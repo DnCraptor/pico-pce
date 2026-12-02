@@ -1,4 +1,5 @@
 #include "graphics.h"
+#include "pce-go/pce-go.h"
 #include <stdio.h>
 #include <string.h>
 #include "malloc.h"
@@ -58,6 +59,8 @@ uint32_t conv_color[1224];
 
 //индекс, проверяющий зависание
 static uint32_t irq_inx = 0;
+static uint32_t inx_buf_dma;
+static uint raster_line = 524;
 
 //функции и константы HDMI
 
@@ -170,64 +173,58 @@ static void pio_set_x(PIO pio, const int sm, uint32_t v) {
 
 
 static void __scratch_y("hdmi_driver") dma_handler_HDMI() {
-    static uint32_t inx_buf_dma;
-    static uint line = 0;
     irq_inx++;
-
     dma_hw->ints0 = 1u << dma_chan_ctrl;
+
+    // The control channel has already started the current scanline.
+    // Prepare the next line, reusing a buffer for each doubled pair.
+    raster_line = raster_line == 524 ? 0 : raster_line + 1;
+    if ((raster_line & 1) == 0 && raster_line != 524) {
+        dma_channel_set_read_addr(dma_chan_ctrl, &DMA_BUF_ADDR[inx_buf_dma & 1], false);
+        return;
+    }
+    const uint line = raster_line == 524 ? 0 : raster_line + 1;
+    ++inx_buf_dma;
     dma_channel_set_read_addr(dma_chan_ctrl, &DMA_BUF_ADDR[inx_buf_dma & 1], false);
-
-    line = line >= 524 ? 0 : line + 1;
-
-    if ((line & 1) == 0) return;
-
-    inx_buf_dma++;
-
 
     uint8_t* activ_buf = (uint8_t *) dma_lines[inx_buf_dma & 1];
 
-    if (graphics_buffer && line < 480) {
-        //область изображения
-        uint8_t* input_buffer = &graphics_buffer[(line / 2) * graphics_buffer_width];
+    if (line < 480) {
+        // Active video must remain active even before a framebuffer is attached.
         uint8_t* output_buffer = activ_buf + 72; //для выравнивания синхры;
         int y = line / 2;
         switch (graphics_mode) {
             case GRAPHICSMODE_DEFAULT:
             case VGA_320x240x256: {
-                //заполняем пространство сверху и снизу графического буфера
-                if (y < graphics_buffer_shift_y || y > graphics_buffer_height) {
-                    memset(output_buffer, 255,SCREEN_WIDTH);
+                const int sy = y - graphics_buffer_shift_y;
+                const int sx = graphics_buffer_shift_x < 0 ? -graphics_buffer_shift_x : 0;
+                const int dx = graphics_buffer_shift_x > 0 ? graphics_buffer_shift_x : 0;
+                const int width = MIN(graphics_buffer_width, SCREEN_WIDTH);
+                const int height = MIN(graphics_buffer_height, XBUF_HEIGHT);
+                if (!graphics_buffer || sy < 0 || sy >= height ||
+                    dx >= SCREEN_WIDTH || sx >= width) {
+                    memset(output_buffer, 255, SCREEN_WIDTH);
                     break;
                 }
-
-                uint8_t* activ_buf_end = output_buffer + SCREEN_WIDTH;
-                //рисуем пространство слева от буфера
-                memset(output_buffer, 255, graphics_buffer_shift_x);
-                output_buffer += graphics_buffer_shift_x;
-
-                //рисуем сам видеобуфер+пространство справа
-                input_buffer = &graphics_buffer[(y - graphics_buffer_shift_y) * (16+320+16)];
-
-                const uint8_t* input_buffer_end = input_buffer + graphics_buffer_width;
-
-                if (graphics_buffer_shift_x < 0) input_buffer -= graphics_buffer_shift_x;
-
-                while (activ_buf_end > output_buffer) {
-                    if (input_buffer < input_buffer_end) {
-                        uint8_t i_color = *input_buffer++;
-                        /* PCE pixels are GGGRRRBB: dropping the low G bit gives the
-                         * nearest colour outside the reserved slots (251..255 ->
-                         * 219..223, one green step darker) */
-                        if (i_color >= BASE_HDMI_CTRL_INX) i_color ^= 0x20;
-                        *output_buffer++ = i_color;
-                    } else
-                        *output_buffer++ = 255;
+                const int count = MIN(width - sx, SCREEN_WIDTH - dx);
+                const uint8_t* input_buffer = graphics_buffer + sy * XBUF_WIDTH + sx;
+                memset(output_buffer, 255, dx);
+                output_buffer += dx;
+                for (int x = 0; x < count; ++x) {
+                    uint8_t i_color = *input_buffer++;
+                    if (i_color >= BASE_HDMI_CTRL_INX) i_color ^= 0x20;
+                    *output_buffer++ = i_color;
                 }
+                memset(output_buffer, 255, SCREEN_WIDTH - dx - count);
 
                 break;
             }
             case TEXTMODE_DEFAULT:
             case TEXTMODE_53x30: {
+                if (!text_buffer) {
+                    memset(output_buffer, 255, SCREEN_WIDTH);
+                    break;
+                }
                 *output_buffer++ = 255;
 
                 for (int x = 0; x < TEXTMODE_COLS; x++) {
@@ -301,11 +298,6 @@ static void __scratch_y("hdmi_driver") dma_handler_HDMI() {
 }
 
 
-static inline void irq_remove_handler_DMA_core1() {
-    irq_set_enabled(VIDEO_DMA_IRQ, false);
-    irq_remove_handler(VIDEO_DMA_IRQ, irq_get_exclusive_handler(VIDEO_DMA_IRQ));
-}
-
 static inline void irq_set_exclusive_handler_DMA_core1() {
     irq_set_exclusive_handler(VIDEO_DMA_IRQ, dma_handler_HDMI);
     irq_set_priority(VIDEO_DMA_IRQ, 0);
@@ -313,39 +305,25 @@ static inline void irq_set_exclusive_handler_DMA_core1() {
 }
 
 //деинициализация - инициализация ресурсов
-static inline bool hdmi_init() {
-    //выключение прерывания DMA
-    if (VIDEO_DMA_IRQ == DMA_IRQ_0) {
+static inline bool hdmi_init(bool restart) {
+    if (restart) {
+        irq_set_enabled(VIDEO_DMA_IRQ, false);
         dma_channel_set_irq0_enabled(dma_chan_ctrl, false);
+        pio_sm_set_enabled(PIO_VIDEO, SM_video, false);
+        pio_sm_set_enabled(PIO_VIDEO_ADDR, SM_conv, false);
+        // Disable all chain participants before aborting any channel.
+        const uint channels[] = {dma_chan_ctrl, dma_chan, dma_chan_pal_conv, dma_chan_pal_conv_ctrl};
+        for (uint i = 0; i < 4; ++i)
+            hw_clear_bits(&dma_hw->ch[channels[i]].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+        for (uint i = 0; i < 4; ++i)
+            dma_channel_abort(channels[i]);
+        dma_channel_acknowledge_irq0(dma_chan_ctrl);
     } else {
-        dma_channel_set_irq1_enabled(dma_chan_ctrl, false);
+        offs_prg1 = pio_add_program(PIO_VIDEO_ADDR, &pio_program_conv_addr_HDMI);
+        offs_prg0 = pio_add_program(PIO_VIDEO, &program_PIO_HDMI);
     }
-
-    irq_remove_handler_DMA_core1();
-
-
-    //остановка всех каналов DMA
-    dma_hw->abort = (1 << dma_chan_ctrl) | (1 << dma_chan) | (1 << dma_chan_pal_conv) | (
-                        1 << dma_chan_pal_conv_ctrl);
-    while (dma_hw->abort) tight_loop_contents();
-
-    //выключение SM основной и конвертора
-
-    //pio_sm_restart(PIO_VIDEO, SM_video);
-    pio_sm_set_enabled(PIO_VIDEO, SM_video, false);
-
-    //pio_sm_restart(PIO_VIDEO_ADDR, SM_conv);
-    pio_sm_set_enabled(PIO_VIDEO_ADDR, SM_conv, false);
-
-
-    //удаление программ из соответствующих PIO
-    pio_remove_program(PIO_VIDEO_ADDR, &pio_program_conv_addr_HDMI, offs_prg1);
-    pio_remove_program(PIO_VIDEO, &program_PIO_HDMI, offs_prg0);
-
-
-    offs_prg1 = pio_add_program(PIO_VIDEO_ADDR, &pio_program_conv_addr_HDMI);
-    offs_prg0 = pio_add_program(PIO_VIDEO, &program_PIO_HDMI);
-    pio_set_x(PIO_VIDEO_ADDR, SM_conv, ((uint32_t) conv_color >> 12));
+    inx_buf_dma = 0;
+    raster_line = 524;
 
     //заполнение палитры
     for (int ci = 0; ci < BASE_HDMI_CTRL_INX; ci++) graphics_set_palette(ci, palette[ci]); //
@@ -381,6 +359,9 @@ static inline bool hdmi_init() {
     sm_config_set_in_shift(&c_c, true, false, 32);
 
     pio_sm_init(PIO_VIDEO_ADDR, SM_conv, offs_prg1, &c_c);
+    pio_sm_exec(PIO_VIDEO_ADDR, SM_conv, pio_encode_mov(pio_isr, pio_null));
+    pio_set_x(PIO_VIDEO_ADDR, SM_conv, ((uint32_t)conv_color >> 12));
+    pio_sm_exec(PIO_VIDEO_ADDR, SM_conv, pio_encode_mov(pio_isr, pio_null));
     pio_sm_set_enabled(PIO_VIDEO_ADDR, SM_conv, true);
 
     //настройка PIO SM для вывода данных
@@ -421,11 +402,18 @@ static inline bool hdmi_init() {
 
     sm_config_set_clkdiv(&c_c, clock_get_hz(clk_sys) / 252000000.0f);
     pio_sm_init(PIO_VIDEO, SM_video, offs_prg0, &c_c);
-    pio_sm_set_enabled(PIO_VIDEO, SM_video, true);
 
     //настройки DMA
     dma_lines[0] = &conv_color[1024];
     dma_lines[1] = &conv_color[1124];
+    // The first doubled scanline is black, with valid sync and porches.
+    for (uint i = 0; i < 2; ++i) {
+        uint8_t *buf = (uint8_t *)dma_lines[i];
+        memset(buf, BASE_HDMI_CTRL_INX + 1, 48);
+        memset(buf + 48, BASE_HDMI_CTRL_INX, 24);
+        memset(buf + 72, 255, SCREEN_WIDTH);
+        memset(buf + 392, BASE_HDMI_CTRL_INX, 8);
+    }
 
     //основной рабочий канал
     dma_channel_config cfg_dma = dma_channel_get_default_config(dma_chan);
@@ -525,12 +513,23 @@ static inline bool hdmi_init() {
         dma_channel_set_irq1_enabled(dma_chan_ctrl, true);
     }
 
-    irq_set_exclusive_handler_DMA_core1();
+    if (!restart) irq_set_exclusive_handler_DMA_core1();
+    else irq_set_enabled(VIDEO_DMA_IRQ, true);
 
     dma_start_channel_mask((1u << dma_chan_ctrl));
+    // Prime the serializer FIFO before its first output instruction.
+    const uint64_t deadline = time_us_64() + 100;
+    while (!pio_sm_is_tx_fifo_full(PIO_VIDEO, SM_video) && time_us_64() < deadline)
+        tight_loop_contents();
+    pio_sm_set_enabled(PIO_VIDEO, SM_video, true);
 
     return true;
 };
+
+void graphics_hdmi_restart(void) {
+    // Only called on the core that owns the HDMI DMA IRQ.
+    hdmi_init(true);
+}
 //выбор видеорежима
 void graphics_set_mode(enum graphics_mode_t mode) {
     graphics_mode = mode;
@@ -594,7 +593,7 @@ void graphics_init() {
     graphics_set_palette(214, RGB888(0xF3, 0xF3, 0x4E)); //yellow
     graphics_set_palette(215, RGB888(0xFF, 0xFF, 0xFF)); //white
 
-    hdmi_init();
+    hdmi_init(false);
 }
 
 void graphics_set_bgcolor(uint32_t color888) //определяем зарезервированный цвет в палитре

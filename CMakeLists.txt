@@ -13,7 +13,7 @@ if (EXISTS ${picoVscode})
 endif()
 # ====================================================================================
 cmake_minimum_required(VERSION 3.13)
-set(PICO_PCE_VERSION "1.1.2")
+set(PICO_PCE_VERSION "1.1.3")
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards )
 set(PICO_BOARD "murmulator" CACHE STRING "Board type")
 #set(PICO_BOARD "murmulator2" CACHE STRING "Board type")
@@ -50,7 +50,7 @@ option(m1p2launcher "Enable m1p2-launcher support" OFF)
 endif()
 
 #set(SOFTTV ON)
-#set(HDMI ON)
+set(HDMI ON)
 #set(I2S ON)
 set(USB_HID ON)
 

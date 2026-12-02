@@ -10,6 +10,8 @@
 #include "graphics.h"
 
 #define LOCKED_LINES_MAX 16
+// Visible pixels must leave 32 bytes of horizontal scratch space per row.
+#define RENDER_WIDTH (XBUF_WIDTH - 32)
 /* The first tile of a line starts (scroll_x & 7) pixels left of column 0 and
  * a sprite may start up to 31 pixels left of it.  On the first line of the
  * block this is before LOCKED_LINE, so keep a guard area there (it is never
@@ -51,7 +53,7 @@ draw_tiles(int Y1, int Y2, int scroll_x, int scroll_y)
 	uint32_t bg_w = _bg_w[(IO_VDC_REG[MWR].W >> 4) & 3]; // Bits 5-4 select the width
 	uint32_t bg_h = _bg_h[(IO_VDC_REG[MWR].W >> 6) & 1]; // Bit 6 selects the height
 
-	int num_tiles = IO_VDC_SCREEN_WIDTH / 8 + 1;
+	int num_tiles = MIN(IO_VDC_SCREEN_WIDTH, RENDER_WIDTH) / 8 + 1;
 	int x;
 	int y = Y1 + scroll_y;
 	int offset = y & 7;
@@ -243,41 +245,28 @@ draw_sprites(int Y1, int Y2, int priority)
 
 		TRACE_SPR("Sprite 0x%02X : X = %d, Y = %d, attr = %d, no = %d\n", n, x, y, attr, no);
 
-		// Sprite is completely outside our window, skip it
-		if (y >= Y2 || y + (cgy + 1) * 16 < Y1 || x >= IO_VDC_SCREEN_WIDTH || x + (cgx + 1) * 16 < 0) {
+		const int width = MIN(IO_VDC_SCREEN_WIDTH, RENDER_WIDTH);
+		const int sprite_w = (cgx + 1) * 16;
+		const int sprite_h = (cgy + 1) * 16;
+		if (y >= Y2 || y + sprite_h <= Y1 || x >= width || x + sprite_w <= 0)
 			continue;
-		}
 
-		cgy *= 16;
+		const bool vflip = (attr & V_FLIP) != 0;
+		const bool hflip = (attr & H_FLIP) != 0;
+		for (int row = 0; row <= cgy; ++row) {
+			const int tile_y = y + (vflip ? cgy - row : row) * 16;
+			const int first = MAX(Y1, tile_y);
+			const int end = MIN(Y2, tile_y + 16);
+			const int height = end - first;
+			if (height <= 0)
+				continue;
 
-        int yi = y - locked_line;
-		uint8_t *P = LOCKED_LINE + ((attr & V_FLIP ? cgy + yi : yi) * XBUF_WIDTH) + x;
-		uint16_t *C = PCE.VRAM + (no * 64);
-
-		for (int yy = 0; yy <= cgy; yy += 16) {
-			int height = 16;
-			if (attr & V_FLIP) {
-				height = MIN(16, Y2 - yi - (cgy - yy));
-			} else {
-				int t = Y1 - y - yy;
-				if (t > 0) {
-					P += t * XBUF_WIDTH;
-					C += t;
-					height -= t;
-				}
-				height = MIN(height, Y2 - y - yy);
-			}
-
-			if (height > 0) {
-				for (int j = 0; j <= cgx; j++) {
-					draw_sprite(P + (attr & H_FLIP ? cgx - j : j) * 16, C + j * 64, height, attr);
-				}
-			} else {
-				MESSAGE_DEBUG("negative sprite height!\n");
-			}
-
-			P += ((attr & V_FLIP) ? -height : height) * XBUF_WIDTH;
-			C += height + 16 * 7;
+			// draw_sprite() reverses the selected rows for V_FLIP.
+			const int src_row = vflip ? 16 - (first - tile_y) - height : first - tile_y;
+			const uint16_t *C = PCE.VRAM + (no + row * 2) * 64 + src_row;
+			uint8_t *P = LOCKED_LINE + (first - locked_line) * XBUF_WIDTH + x;
+			for (int j = 0; j <= cgx; ++j)
+				draw_sprite(P + (hflip ? cgx - j : j) * 16, C + j * 64, height, attr);
 		}
 	}
 }

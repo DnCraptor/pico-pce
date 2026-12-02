@@ -114,6 +114,9 @@ extern "C" void __no_inline_not_in_flash_func(pce_safe_reset)(void) {
 static FATFS fs;
 bool reboot = false;
 semaphore vga_start_semaphore;
+#ifdef HDMI
+static semaphore hdmi_restart_request, hdmi_restart_done;
+#endif
 // set by the render core once text/graphics buffers are attached to the video driver
 static volatile bool render_ready = false;
 
@@ -511,6 +514,9 @@ bool filebrowser_loadfile(const char pathname[256]) {
     size_t total_read = 0;
     UINT bytes_read = 0;
     bool verify_failed = false;
+#ifdef HDMI
+    bool flash_written = false;
+#endif
 
     if (use_psram) {
         uint8_t *dst = (uint8_t *) PCE_PSRAM_BASE;
@@ -571,6 +577,9 @@ bool filebrowser_loadfile(const char pathname[256]) {
                 flash_write_sector(target, buffer);
                 restore_interrupts(ints);
                 multicore_lockout_end_blocking();
+#ifdef HDMI
+                flash_written = true;
+#endif
                 if (memcmp(mapped, buffer, FLASH_SECTOR_SIZE) != 0) {
                     verify_failed = true;
                     break;
@@ -585,6 +594,12 @@ bool filebrowser_loadfile(const char pathname[256]) {
         memset(buffer, 0, FLASH_SECTOR_SIZE);
     }
     f_close(&file);
+#ifdef HDMI
+    if (flash_written) {
+        sem_release(&hdmi_restart_request);
+        sem_acquire_blocking(&hdmi_restart_done);
+    }
+#endif
 
     if (verify_failed)
         return fail("ERROR: Flash verify failed!       ");
@@ -1094,6 +1109,12 @@ void __time_critical_func(render_core)() {
     uint64_t last_frame_tick = tick;
 
     while (true) {
+#ifdef HDMI
+        if (sem_try_acquire(&hdmi_restart_request)) {
+            graphics_hdmi_restart();
+            sem_release(&hdmi_restart_done);
+        }
+#endif
 
         if (tick >= last_frame_tick + frame_tick) {
 #ifdef TFT
@@ -1126,6 +1147,10 @@ int main() {
     pce_psram_init();
 
     sem_init(&vga_start_semaphore, 0, 1);
+#ifdef HDMI
+    sem_init(&hdmi_restart_request, 0, 1);
+    sem_init(&hdmi_restart_done, 0, 1);
+#endif
     multicore_launch_core1(render_core);
     sem_release(&vga_start_semaphore);
     // Do not draw before the video driver has its text buffer:
@@ -1185,11 +1210,17 @@ int main() {
 
             pce_run();
 
+#if defined(HDMI)
+            const int width = MIN(PCE.VDC.screen_width, 320u);
+            graphics_set_buffer((uint8_t*)SCREEN, width, PCE.VDC.screen_height);
+            graphics_set_offset((320 - width) / 2, 0);
+#else
             graphics_set_buffer((uint8_t*)SCREEN, PCE.VDC.screen_width == 256 ? 256 : 320, PCE.VDC.screen_height);
 #if SOFTTV
             graphics_set_offset(0, 0);
 #else
             graphics_set_offset(PCE.VDC.screen_width == 256 ? 32 : 0,0);
+#endif
 #endif
 
             psg_update((int16_t *) audio_buffer, AUDIO_BUFFER_LENGTH, 0xff);
